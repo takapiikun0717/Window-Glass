@@ -1,7 +1,7 @@
 [mod]
 name="Window Glass"
 id="WindowGlass"
-version="0.15.1"
+version="0.19.0"
 
 [autoload]
 WindowGlass="res://mods/WindowGlass/Main.gd"

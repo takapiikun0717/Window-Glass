@@ -13,9 +13,16 @@ const FRAME_BUDGET = 3000
 # Falling pieces: they always vanish after this many seconds.
 const SHARD_LIFE = 10.0
 const MAX_SHARDS = 160
-const NAMES = ["Intact", "Cracked", "Small hole", "Half broken", "Mostly broken", "Few shards"]
+const NAMES = ["Intact", "Cracked", "Small hole", "Half broken", "Mostly broken", "Few shards", "Bullet holes", "Knife stabs", "Lower half: cracked", "Lower half: small hole", "Lower half: half broken", "Lower half: rim only", "Both bottom corners", "One bottom corner"]
+# The lottery entries from 8 on: glass that is only left near the bottom.
+# [shape name, how broken it counts as, what is left after it shatters]
+const LOW = [["lowcrack", 3, "lowrest"], ["lowhole", 3, "lowrest"], ["lowhalf", 4, "lowrest"], ["lowrim", 4, "lowrest"], ["two", 4, "tworest"], ["one", 4, "onerest"]]
 
-var weights = [3, 7, 12, 18, 25, 35]
+# 6 and 7 are intact glass that already has holes in it, 8 and up see LOW.
+var weights = [3, 7, 12, 18, 25, 35, 12, 8, 5, 7, 9, 12, 14, 16]
+# Percent of damaged glass (stages 1 to 4) that also has old holes.
+var damaged_bullet = 25
+var damaged_knife = 15
 var collision_enabled = true
 var session_seed = 0
 var shapes = {}
@@ -30,9 +37,13 @@ var volume = 80
 # Panes waiting to be rebuilt.
 var queue = []
 var playing = 0
+var logged = 0
 var falling = true
 var shards = []
 var shard_meshes = []
+var weapons = []
+var grenades = []
+var game_data = null
 
 func _ready():
 	var rng = RandomNumberGenerator.new()
@@ -46,7 +57,7 @@ func _ready():
 	_setup_mcm()
 	get_tree().node_added.connect(_on_node_added)
 	_scan(get_tree().root)
-	print("[WindowGlass] ready, seed=", session_seed)
+	print("[WindowGlass] ready, seed=", session_seed, " breakable=", breakable, " collision=", collision_enabled, " weights=", weights)
 
 # All textures are loaded at start, so the first hit does not have to.
 func _load_materials():
@@ -72,7 +83,9 @@ func _on_node_added(node):
 	if script.resource_path == "res://Scripts/Explosion.gd":
 		_explosion.call_deferred(node)
 	elif script.resource_path == "res://Scripts/Grenade.gd":
-		node.body_entered.connect(_on_grenade_contact.bind(node))
+		_track_grenade(node)
+	elif script.resource_path == "res://Scripts/WeaponRig.gd":
+		weapons.append(node)
 
 func _add_glass(frames):
 	if not is_instance_valid(frames) or not frames.is_inside_tree() or frames.has_meta("window_glass"):
@@ -106,14 +119,118 @@ func _add_glass(frames):
 				roll -= weights[s]
 				if roll < 0:
 					break
-			# stage, shape variant, mirrored, holes made by hits
-			states[key] = [stage, rng.randi() % shapes[str(stage)].size(), rng.randf() < 0.5, []]
+			var old = ""
+			var family = ""
+			if stage >= 8:
+				family = LOW[stage - 8][0]
+				stage = LOW[stage - 8][1]
+			elif stage >= 6:
+				old = "bullet" if stage == 6 else "knife"
+				stage = 0
+			var shape = family if family != "" else str(stage)
+			# stage, shape variant, mirrored, holes, low shape name or ""
+			states[key] = [stage, rng.randi() % shapes[shape].size(), rng.randf() < 0.5, [], family]
+			if old != "":
+				states[key][3] = _old_holes(rng, _size(panes[i]), old)
+			elif family != "" or (stage >= 1 and stage <= 4):
+				var extra = rng.randf() * 100.0
+				if extra < damaged_bullet:
+					states[key][3] = _damaged_holes(rng, panes[i], states[key], "bullet")
+				elif extra < damaged_bullet + damaged_knife:
+					states[key][3] = _damaged_holes(rng, panes[i], states[key], "knife")
 		var holder = Node3D.new()
 		holder.set_meta("pane", panes[i])
 		holder.set_meta("key", key)
 		root.add_child(holder)
 		holders.append(holder)
 		_make_pane(holder)
+	print("[WindowGlass] built ", building, " panes=", panes.size())
+
+# Holes that were there before the player arrived: a few scattered shots,
+# sometimes a tight group, or one to three knife stabs.
+func _old_holes(rng, size, kind):
+	var margin = 0.08 if kind == "bullet" else 0.18
+	var low = Vector2(minf(margin, size.x * 0.3), minf(margin, size.y * 0.3))
+	var high = size - low
+	var group = kind == "bullet" and rng.randf() < 0.25
+	var count = rng.randi_range(1, 3)
+	if kind == "bullet":
+		count = rng.randi_range(4, 6) if group else rng.randi_range(1, 4)
+	var center = Vector2(rng.randf_range(low.x, high.x), rng.randf_range(low.y, high.y))
+	var gap = 0.05 if group else (0.12 if kind == "bullet" else 0.2)
+	var holes = []
+	for attempt in 30:
+		if holes.size() >= count:
+			break
+		var point
+		if group:
+			point = (center + Vector2.from_angle(rng.randf() * TAU) * rng.randf() * 0.2).clamp(low, high)
+		else:
+			point = Vector2(rng.randf_range(low.x, high.x), rng.randf_range(low.y, high.y))
+		var free = true
+		for hole in holes:
+			if hole[1].distance_to(point) < gap:
+				free = false
+		if free:
+			holes.append([kind, point, rng.randf() * TAU, rng.randi() % 1000000])
+	return holes
+
+# Old holes in glass that is already damaged. They are only put where there
+# is still glass, preferably with glass all around them.
+func _damaged_holes(rng, pane, state, kind):
+	var pieces = _base_pieces(pane, state)
+	var total = _total_area(pieces)
+	if total < MIN_AREA:
+		return []
+	var most = 4 if kind == "bullet" else 2
+	if state[0] == 4:
+		most = 2 if kind == "bullet" else 1
+	var count = rng.randi_range(1, most)
+	var reach = 0.05 if kind == "bullet" else 0.08
+	var gap = 0.12 if kind == "bullet" else 0.2
+	var holes = []
+	for i in count:
+		var best = null
+		var score = -1
+		for attempt in 16:
+			var point = _glass_point(rng, pieces, total)
+			var free = true
+			for hole in holes:
+				if hole[1].distance_to(point) < gap:
+					free = false
+			if not free:
+				continue
+			var around = 0
+			for k in 4:
+				if _on_glass(pieces, point + Vector2.from_angle(k * TAU / 4.0) * reach):
+					around += 1
+			if around > score:
+				best = point
+				score = around
+			if score == 4:
+				break
+		if best != null:
+			holes.append([kind, best, rng.randf() * TAU, rng.randi() % 1000000])
+	return holes
+
+# A random point on the glass, every part of it equally likely.
+func _glass_point(rng, pieces, total):
+	var roll = rng.randf() * total
+	var poly = pieces[0]
+	for piece in pieces:
+		poly = piece
+		roll -= _area(piece)
+		if roll < 0:
+			break
+	# Triangles only: the lottery shapes are lists of triangles.
+	var side = sqrt(rng.randf())
+	return poly[0].lerp(poly[1].lerp(poly[2], rng.randf()), side)
+
+func _on_glass(pieces, point):
+	for poly in pieces:
+		if Geometry2D.is_point_in_polygon(point, poly):
+			return true
+	return false
 
 # Multi Save Slots Reborn: every save slot has its own glass. 0 without the mod.
 func _save_slot():
@@ -134,9 +251,21 @@ func _local(pane, point):
 func _size(pane):
 	return Vector2(pane[3] - pane[2], pane[5] - pane[4])
 
+# Which set of shapes and textures a pane uses.
+func _shape(state):
+	return state[4] if state[4] != "" else str(state[0])
+
+# What is left of low glass: the same corners or the bottom edge, only smaller.
+func _rest(state):
+	for entry in LOW:
+		if entry[0] == state[4]:
+			state[4] = entry[2]
+	state[0] = 5
+	state[3].clear()
+
 # The lottery shape of a pane as convex polygons.
 func _base_pieces(pane, state):
-	var points = shapes[str(state[0])][state[1]]
+	var points = shapes[_shape(state)][state[1]]
 	var size = _size(pane)
 	var pieces = []
 	for i in range(0, points.size(), 6):
@@ -151,7 +280,7 @@ func _base_pieces(pane, state):
 # The cut glass of a pane is kept, so a new hit only has to cut its own hole.
 func _cache(holder):
 	var state = states[holder.get_meta("key")]
-	var shape = [state[0], state[1], state[2]]
+	var shape = [state[0], state[1], state[2], state[4]]
 	if holder.has_meta("cache"):
 		var old = holder.get_meta("cache")
 		if old.shape == shape and old.applied <= state[3].size():
@@ -350,7 +479,7 @@ func _build(holder):
 				var u = point.x / size.x
 				uvs.append(Vector2(1.0 - u if state[2] else u, point.y / size.y))
 	if not verts.is_empty():
-		visual.add_child(_mesh_instance(verts, uvs, normal, _material("glass_%d_%d" % [state[0], state[1]])))
+		visual.add_child(_mesh_instance(verts, uvs, normal, _material("glass_%s_%d" % [_shape(state), state[1]])))
 	# One mesh for all cracks that use the same texture.
 	var groups = {}
 	for crack in cache.cracks:
@@ -414,6 +543,7 @@ func _on_body_child(child, body):
 	var script = child.get_script()
 	if script != null and script.resource_path == "res://Scripts/Hit.gd":
 		var kind = "knife" if child.scene_file_path.ends_with("Hit_Knife.tscn") else "bullet"
+		_log("hit " + kind)
 		# Deferred: the game places the effect after adding it.
 		_hit_pane.call_deferred(body, child, kind)
 
@@ -436,9 +566,92 @@ func _hit_pane(body, effect, kind):
 		var flat = Vector2(blade.x if pane[0] == "x" else blade.z, -blade.y)
 		if flat.length() > 0.1:
 			angle = flat.angle()
-	_add_hole(holder, kind, effect.global_position, angle)
+	var point = effect.global_position
+	var scene = effect.scene_file_path
+	_add_hole(holder, kind, point, angle)
+	if kind == "bullet":
+		_pass_through(body, point, scene)
 
-func _on_grenade_contact(other, grenade):
+# Bullets go through glass: the shot carries on behind the pane, hits what is
+# there and damages it like the game does.
+func _pass_through(first, point, scene):
+	var weapon = null
+	for w in weapons:
+		if is_instance_valid(w) and w.is_inside_tree() and w.is_visible_in_tree():
+			weapon = w
+	if weapon == null:
+		return
+	if game_data == null:
+		game_data = load("res://Resources/GameData.tres")
+	var direction = (point - _eye(point)).normalized()
+	var space = get_viewport().world_3d.direct_space_state
+	var skip = [first.get_rid()]
+	var from = point + direction * 0.03
+	for i in 4:
+		var query = PhysicsRayQueryParameters3D.create(from, from + direction * 300.0, 0xFFFFFFFF)
+		query.exclude = skip
+		var hit = space.intersect_ray(query)
+		if hit.is_empty():
+			return
+		var collider = hit.collider
+		if collider.has_meta("holder"):
+			# Another pane behind: it breaks too.
+			skip.append(collider.get_rid())
+			_add_hole(collider.get_meta("holder"), "bullet", hit.position, randf() * TAU)
+			from = hit.position + direction * 0.03
+			continue
+		if collider is Hitbox:
+			collider.ApplyDamage(weapon.data.damage, game_data.playerVector, weapon.identifier)
+			return
+		if collider.owner is Mine:
+			collider.owner.InstantDetonate()
+			return
+		if scene != "":
+			var packed = load(scene)
+			if packed != null:
+				var mark = packed.instantiate()
+				collider.add_child(mark)
+				mark.global_position = hit.position
+				mark.scale = Vector3.ONE / collider.global_transform.basis.get_scale()
+				var normal = hit.normal
+				if normal == Vector3.UP or normal == Vector3.DOWN:
+					mark.look_at(hit.position + normal, Vector3.RIGHT)
+				else:
+					mark.look_at(hit.position + normal, Vector3.DOWN)
+				mark.global_rotation.z = randf_range(-360, 360)
+				mark.Emit()
+				mark.PlayHit(collider.get("surface"))
+		return
+
+# Grenades fly through the glass instead of bouncing off it: they ignore every
+# pane, and a ray from their last position to the new one finds the pane.
+func _track_grenade(grenade):
+	for h in holders:
+		if is_instance_valid(h):
+			var b = _body(h)
+			if b != null:
+				grenade.add_collision_exception_with(b)
+	grenades.append([grenade, grenade.global_position])
+
+func _grenade_flight():
+	var space = get_viewport().world_3d.direct_space_state
+	var alive = []
+	for entry in grenades:
+		var grenade = entry[0]
+		if not is_instance_valid(grenade):
+			continue
+		var now = grenade.global_position
+		if breakable and entry[1].distance_to(now) > 0.001:
+			var query = PhysicsRayQueryParameters3D.create(entry[1], now, 0xFFFFFFFF)
+			query.exclude = [grenade.get_rid()]
+			var hit = space.intersect_ray(query)
+			if not hit.is_empty() and hit.collider.has_meta("holder"):
+				_on_grenade_contact(hit.collider, grenade, hit.position)
+		entry[1] = now
+		alive.append(entry)
+	grenades = alive
+
+func _on_grenade_contact(other, grenade, spot):
 	if not breakable or not (other is Node) or not other.has_meta("holder"):
 		return
 	var holder = other.get_meta("holder")
@@ -450,7 +663,7 @@ func _on_grenade_contact(other, grenade):
 		return
 	done.append(holder.get_instance_id())
 	grenade.set_meta("glass_hit", done)
-	_add_hole(holder, "grenade", grenade.global_position, randf() * TAU)
+	_add_hole(holder, "grenade", spot, randf() * TAU)
 
 # Breaks a pane where it was hit, in a shape that depends on the weapon.
 func _add_hole(holder, kind, world, angle):
@@ -458,6 +671,7 @@ func _add_hole(holder, kind, world, angle):
 	var state = states[holder.get_meta("key")]
 	var size = _size(pane)
 	var local = holder.global_transform.affine_inverse() * world
+	_log("hole %s stage=%d holes=%d at %s" % [kind, state[0], state[3].size(), str(local)])
 	var along = local.x if pane[0] == "x" else local.z
 	var point = Vector2(clampf(along - pane[2], 0.0, size.x), clampf(pane[5] - local.y, 0.0, size.y))
 	if state[3].size() >= 24:
@@ -483,7 +697,16 @@ func _add_hole(holder, kind, world, angle):
 			_burst(holder, point, away, 7, 0.04, 0.05)
 	_queue_rebuild(holder)
 
+# Only the first hits are written to the log, to find problems.
+func _log(text):
+	if logged < 60:
+		logged += 1
+		print("[WindowGlass] ", text, " breakable=", breakable)
+
 func _shatter(state):
+	if state[4] != "":
+		_rest(state)
+		return
 	state[0] = 5
 	state[1] = randi() % shapes["5"].size()
 	state[2] = randf() < 0.5
@@ -496,11 +719,19 @@ func _damage(holder, steps, source):
 	var state = states[holder.get_meta("key")]
 	if state[0] >= 5:
 		return
-	state[0] = mini(state[0] + steps, 5)
-	state[1] = randi() % shapes[str(state[0])].size()
-	state[2] = randf() < 0.5
-	if state[0] >= 5:
-		state[3].clear()
+	if state[4] != "":
+		# Low glass never grows back higher up: it keeps its shape and side.
+		if state[4].begins_with("low") and state[0] < 4 and steps < 2:
+			state[4] = "lowrim"
+			state[0] = 4
+		else:
+			_rest(state)
+	else:
+		state[0] = mini(state[0] + steps, 5)
+		state[1] = randi() % shapes[str(state[0])].size()
+		state[2] = randf() < 0.5
+		if state[0] >= 5:
+			state[3].clear()
 	_spill(holder, _away(holder, source), 8)
 	_queue_rebuild(holder)
 
@@ -664,6 +895,8 @@ func _spawn_shard(holder, local, away, offset, size):
 
 # Pieces fall until they land on something, and vanish after SHARD_LIFE.
 func _physics_process(delta):
+	if not grenades.is_empty():
+		_grenade_flight()
 	if shards.is_empty():
 		return
 	var space = get_viewport().world_3d.direct_space_state
@@ -768,23 +1001,33 @@ func _setup_mcm():
 			"tooltip": "Relative chance. Applied on the next map load.",
 			"default": weights[i], "value": weights[i],
 			"minRange": 0, "maxRange": 100, "menu_pos": i + 1})
-	config.set_value("Bool", "collision", {
+	config.set_value("Int", "damaged_bullet", {
+		"name": "Bullet holes on damaged glass (%)",
+		"tooltip": "Chance that damaged glass (1-4 and 8-13) also has old bullet holes. Applied after restarting the game.",
+		"default": 25, "value": 25,
+		"minRange": 0, "maxRange": 100, "menu_pos": 15})
+	config.set_value("Int", "damaged_knife", {
+		"name": "Knife stabs on damaged glass (%)",
+		"tooltip": "Chance that damaged glass (1-4 and 8-13) also has old knife stabs. Applied after restarting the game.",
+		"default": 15, "value": 15,
+		"minRange": 0, "maxRange": 100, "menu_pos": 16})
+	config.set_value("Bool", "glass_collision", {
 		"name": "Glass collision",
 		"tooltip": "Remaining glass blocks movement and bullets. Applied on the next map load.",
-		"default": true, "value": true, "menu_pos": 10})
-	config.set_value("Bool", "breakable", {
+		"default": true, "value": true, "menu_pos": 20})
+	config.set_value("Bool", "glass_breakable", {
 		"name": "Breakable glass",
 		"tooltip": "Bullets, knives and grenades break the glass. Hits need glass collision.",
-		"default": true, "value": true, "menu_pos": 11})
+		"default": true, "value": true, "menu_pos": 21})
 	config.set_value("Int", "volume", {
 		"name": "Break sound volume",
 		"tooltip": "0 turns the sound off.",
 		"default": 80, "value": 80,
-		"minRange": 0, "maxRange": 100, "menu_pos": 12})
+		"minRange": 0, "maxRange": 100, "menu_pos": 22})
 	config.set_value("Bool", "shards", {
 		"name": "Falling shards",
 		"tooltip": "Broken glass drops pieces. They vanish after 10 seconds.",
-		"default": true, "value": true, "menu_pos": 13})
+		"default": true, "value": true, "menu_pos": 23})
 	var path = CONFIG_DIR + "/config.ini"
 	if not FileAccess.file_exists(path):
 		DirAccess.make_dir_recursive_absolute(CONFIG_DIR)
@@ -792,6 +1035,15 @@ func _setup_mcm():
 	else:
 		helpers.CheckConfigurationHasUpdated(MOD_ID, config, path)
 		config.load(path)
+		# Up to 0.17.1 these two could end up switched off without the player
+		# doing it. They have new names now, so they start switched on.
+		var dropped = false
+		for old in ["collision", "breakable"]:
+			if config.has_section_key("Bool", old):
+				config.erase_section_key("Bool", old)
+				dropped = true
+		if dropped:
+			config.save(path)
 	_apply(config)
 	helpers.RegisterConfiguration(MOD_ID, "Window Glass", CONFIG_DIR, "Glass for building windows", {"config.ini": _on_config})
 
@@ -803,10 +1055,16 @@ func _apply(config):
 		var entry = config.get_value("Int", "weight%d" % i, null)
 		if entry != null:
 			weights[i] = int(entry["value"])
-	var c = config.get_value("Bool", "collision", null)
+	var db = config.get_value("Int", "damaged_bullet", null)
+	if db != null:
+		damaged_bullet = int(db["value"])
+	var dk = config.get_value("Int", "damaged_knife", null)
+	if dk != null:
+		damaged_knife = int(dk["value"])
+	var c = config.get_value("Bool", "glass_collision", null)
 	if c != null:
 		collision_enabled = bool(c["value"])
-	var b = config.get_value("Bool", "breakable", null)
+	var b = config.get_value("Bool", "glass_breakable", null)
 	if b != null:
 		breakable = bool(b["value"])
 	var f = config.get_value("Bool", "shards", null)
